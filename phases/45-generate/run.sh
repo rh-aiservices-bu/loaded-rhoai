@@ -12,6 +12,6 @@ python3 tools/cluster_refs.py "$GEN_DIR/cluster-refs.json" || die "cluster refs"
 log "population $POP, seed $SEED"
 python3 tools/generate.py --profile "$PROFILE" --seed "$SEED" ${MODELS:+--models "$MODELS"} ${RUNNING_MODELS:+--running-models "$RUNNING_MODELS"} \
   --out "$GEN_DIR" --images "$GEN_DIR/notebook-images.json" --ogx-config "$GEN_DIR/ogx-base-config.yaml" \
-  --refs "$GEN_DIR/cluster-refs.json" || die "generate"
+  --refs "$GEN_DIR/cluster-refs.json" --release "$RHOAI_VERSION" || die "generate"
 [ -f "$GEN_DIR/$POP/users.json" ] || die "expected $GEN_DIR/$POP/users.json"
 log "phase 45 done"

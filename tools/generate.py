@@ -58,19 +58,26 @@ class Pop:
         self.inventory = []
         self.skipped = []   # variants that can't be healthy on this release, with the reason
 
-    def skip(self, variant, reason):
-        self.skipped.append({"variant": variant, "reason": reason})
+    def skip(self, variant, reason, jira=None):
+        # jira links a gated-off variant to the customer escalation it tracks (still broken on this release).
+        self.skipped.append({"variant": variant, "reason": reason, **({"jira": jira} if jira else {})})
 
-    def add(self, ns_key, doc, state="static", owner=None, variant=None, probes=None):
+    def add(self, ns_key, doc, state="static", owner=None, variant=None, probes=None, jira=None):
+        # jira tags an object with the customer escalation it reproduces (tracked across upgrades).
+        if jira:
+            md = doc["metadata"]
+            md["labels"] = {**(md.get("labels") or {}), "loaded-rhoai.io/jira": jira}
         self.docs.setdefault(ns_key, []).append(doc)
         self.expect(doc["apiVersion"], doc["kind"], doc["metadata"].get("namespace"), doc["metadata"]["name"], state, owner,
-                    variant=variant, probes=probes)
+                    variant=variant, probes=probes, jira=jira)
 
-    def expect(self, api_version, kind, ns, name, state, owner=None, created_by=None, variant=None, probes=None):
+    def expect(self, api_version, kind, ns, name, state, owner=None, created_by=None, variant=None, probes=None, jira=None):
         """Record an object; also used for objects something else creates (a seeding step, or the product
-        on a user's behalf). Variants carry effect probes (tools/variants.py)."""
+        on a user's behalf). Variants carry effect probes (tools/variants.py); jira links the object to the
+        customer escalation it reproduces, so the variants/upgrade sections track it across releases."""
         self.inventory.append({"apiVersion": api_version, "kind": kind, "namespace": ns, "name": name, "state": state, "owner": owner,
                                **({"createdBy": created_by} if created_by else {}), **({"variant": variant} if variant else {}),
+                               **({"jira": jira} if jira else {}),
                                **({"probes": probes} if probes else {})})
 
 
@@ -294,7 +301,7 @@ def ogx_server(ns, name, base_config, endpoint, pg):
     ]
 
 
-def build(cfg, seed, images, ogx_config=None, refs=None):
+def build(cfg, seed, images, ogx_config=None, refs=None, release=None):
     pop = Pop(cfg, seed, images)
     users = make_users(cfg, seed)
     teams = sorted({u["team"] for u in users.values()})
@@ -496,6 +503,7 @@ def build(cfg, seed, images, ogx_config=None, refs=None):
         import variants
         variants.build(pop, refs, {
             "teams": teams, "running_models": running_models, "seed": seed, "buckets": buckets,
+            "release": release, "ogx_config": ogx_config, "ogx_server": ogx_server,
             "postgres": postgres, "secret_value": secret_value, "dspa": dspa, "raycluster": raycluster,
             "trainjob": trainjob, "spark": spark_pi,
             "serving_runtime": lambda ns, name: {**serving_runtime(ns), "metadata": {**serving_runtime(ns)["metadata"], "name": name}},
@@ -518,6 +526,7 @@ def main():
     ap.add_argument("--running-models", type=int, help="override how many of them run")
     ap.add_argument("--ogx-config", help="the OGX image's config.yaml (tools/ogx_base_config.sh); without it, no OGX servers")
     ap.add_argument("--refs", help="shipped names and objects from tools/cluster_refs.py; without it, no customised variants")
+    ap.add_argument("--release", default=os.environ.get("RHOAI_VERSION"), help="RHOAI release (e.g. 3.5.2, 3.6.0-ea.2); gates escalation canaries per release")
     a = ap.parse_args()
     images = json.load(open(a.images))
     cfg = dict(PROFILES[a.profile])
@@ -527,7 +536,7 @@ def main():
         cfg["sv_running"] = a.running_models
     ogx_config = open(a.ogx_config).read() if a.ogx_config else None
     refs = json.load(open(a.refs)) if a.refs else None
-    pop, users, buckets = build(cfg, a.seed, images, ogx_config, refs)
+    pop, users, buckets = build(cfg, a.seed, images, ogx_config, refs, a.release)
 
     name = a.profile + (f"-m{cfg['sv_total']}" if a.models is not None else "")
     out = os.path.join(a.out, name)
