@@ -522,12 +522,23 @@ def build(cfg, seed, images, ogx_config=None, refs=None, release=None, ext_model
         ns = f"lr-{tail[(i + 4) % len(tail)]}"
         pop.add("_after_ca", {"apiVersion": "trustyai.opendatahub.io/v1", "kind": "EvalHub", "metadata": {"name": "evalhub", "namespace": ns},
                               "spec": {"database": {"type": "sqlite"}}}, state="ready")
-    # MLflow is cluster-scoped: one tracking server for the whole cluster, as the dashboard expects.
+    # MLflow is cluster-scoped and the CR name must be 'mlflow' (the operator enforces a singleton).
+    # Backed by an external Postgres (the supported, production config customers use; RHOAIENG-102324)
+    # rather than SQLite. The URI needs sslmode=disable, or MLflow's psycopg2 fails to connect with
+    # "server does not support SSL, but SSL was required" (the PG has no TLS). Postgres + the URI secret
+    # go in the cluster shard ahead of the CR; MLflow retries until the database is up.
+    mlns = "redhat-ods-applications"
+    mlpw = secret_value(seed, "mlflow-db")
+    for d in postgres(mlns, "mlflow-db", "mlflow", mlpw):
+        pop.add("_cluster", d, state="ready" if d["kind"] == "Deployment" else "static")
+    pop.add("_cluster", {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "mlflow-db-uri", "namespace": mlns},
+                         "stringData": {"uri": f"postgresql://mlflow:{mlpw}@mlflow-db.{mlns}.svc:5432/mlflow?sslmode=disable"}})
     pop.add("_cluster", {"apiVersion": "mlflow.opendatahub.io/v1", "kind": "MLflow", "metadata": {"name": "mlflow"},
-                         "spec": {"backendStoreUri": "sqlite:////mlflow/mlflow.db", "registryStoreUri": "sqlite:////mlflow/mlflow.db",
+                         "spec": {"backendStoreUriFrom": {"name": "mlflow-db-uri", "key": "uri"},
+                                  "registryStoreUriFrom": {"name": "mlflow-db-uri", "key": "uri"},
                                   "artifactsDestination": "file:///mlflow/artifacts", "serveArtifacts": True,
                                   "storage": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "5Gi"}}}}},
-            state="ready")
+            state="ready", jira="RHOAIENG-102324")
     # Gen AI playgrounds: created through the dashboard's gen-ai API by a team member, exactly as the
     # dashboard does it (phase 63). One per team that uses gen AI, wired to a MaaS model.
     playgrounds = []
