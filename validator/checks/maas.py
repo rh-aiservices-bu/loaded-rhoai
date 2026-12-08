@@ -89,6 +89,33 @@ def run(r, ctx):
         if key.get("id"):
             _call(f"{maas}/maas-api/v1/api-keys/{key['id']}", token=tok["access_token"], method="DELETE")
 
+    # External model through MaaS (escalation canary). Present only when one is configured
+    # (phases/56-external-models). On 3.5.2 the model is registered and listed, but a chat returns upstream
+    # 401 "No api key passed in": the ipp ext-proc doesn't inject the provider credential for a custom
+    # endpoint (the provider creates a tls SIMPLE DestinationRule with no SNI/CA option; RHOAIENG-101804
+    # territory). Recorded here so the upgrade comparison reports whether 3.6 fixes it.
+    ext = next((o for o in ctx["inventory"] if o.get("variant") == "external-model" and o["kind"] == "ExternalModel"), None)
+    if ext:
+        mid = ext["name"]
+        name = sorted(n for n, u in users.items() if not u.get("admin"))[0]
+        code, tok = _call(f"{issuer}/protocol/openid-connect/token",
+                          form={"grant_type": "password", "client_id": "maas-oidc", "scope": "openid", "username": name, "password": users[name]["password"]})
+        key = {}
+        if code == 200:
+            code, key = _call(f"{maas}/maas-api/v1/api-keys", {"name": "loaded-rhoai-extmodel", "expiresIn": "1h"}, token=tok["access_token"])
+        if key.get("key"):
+            code, models = _call(f"{maas}/v1/models", token=key.get("key"), method="GET")
+            listed = code == 200 and mid in [m["id"] for m in models.get("data", [])]
+            # Non-blocking: /v1/models is scoped to the key's bound (tier) subscription, so a tiered user
+            # may not see the external model even though the AuthPolicy lets them chat it. Informational.
+            r.check(CAT, f"external model {mid} is listed for an authenticated user", listed, f"http {code} (listed only within the bound subscription)", blocking=False)
+            code, resp = _call(f"{maas}/v1/chat/completions", {"model": mid, "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}]}, token=key.get("key"))
+            r.check(CAT, f"external model {mid} answers a chat through MaaS", code == 200 and "choices" in resp, f"http {code} {json.dumps(resp)[:200]}")
+            if key.get("id"):
+                _call(f"{maas}/maas-api/v1/api-keys/{key['id']}", token=tok["access_token"], method="DELETE")
+        else:
+            r.check(CAT, f"external model {mid}: mint a key to chat it", False, f"http {code} {json.dumps(key)[:160]}")
+
     # maaspal, when asked: a plan file of [[scenario, {overrides}], ...]
     plan = ctx.get("maaspal_plan")
     if not plan:

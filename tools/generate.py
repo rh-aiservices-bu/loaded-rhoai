@@ -333,9 +333,12 @@ def external_model(spec):
          "metadata": {"name": f"external-{name}-access", "namespace": MAAS},
          "spec": {"modelRefs": [{"name": name, "namespace": EXT}],
                   "subjects": {"groups": [{"name": "system:authenticated"}], "users": []}}},
+        # Low priority (below the tiers at 50/60/70): a key binds to its highest-priority matching
+        # subscription, so a higher value here would hijack every authenticated user's tier binding
+        # (and the load generator's). Access to the model comes from the MaaSAuthPolicy above, not this.
         {"apiVersion": "maas.opendatahub.io/v1alpha1", "kind": "MaaSSubscription",
          "metadata": {"name": f"external-{name}", "namespace": MAAS},
-         "spec": {"owner": {"groups": [{"name": "system:authenticated"}], "users": []}, "priority": 80,
+         "spec": {"owner": {"groups": [{"name": "system:authenticated"}], "users": []}, "priority": 10,
                   "modelRefs": [{"name": name, "namespace": EXT, "tokenRateLimits": [{"limit": 100000, "window": "1h"}]}]}},
     ]
 
