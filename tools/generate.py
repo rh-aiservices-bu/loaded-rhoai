@@ -651,6 +651,11 @@ def main():
     external = pop.docs.pop("_external", [])
     with open(os.path.join(out, "external-model.json"), "w") as f:
         json.dump({"apiVersion": "v1", "kind": "List", "items": external}, f)
+    # OGX external-access objects (>=3.6 only): applied by phases/59-ogx-external after it fills the
+    # hostname and mints the TLS secret; not applied by the phase-60 shard loop.
+    ogx_ext = pop.docs.pop("_ogx_external", [])
+    with open(os.path.join(out, "ogx-external.json"), "w") as f:
+        json.dump({"apiVersion": "v1", "kind": "List", "items": ogx_ext}, f)
     keys = sorted(pop.docs)
     for s in range(0, len(keys), 25):
         items = [d for k in keys[s:s + 25] for d in pop.docs[k]]

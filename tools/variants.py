@@ -261,12 +261,26 @@ def build(pop, refs, ctx):
     # runtime hostname + TLS secret) and validated by the effect probe recorded here.
     JIRA_OGX_EXT = "RHOAIENG-101618"
     if ctx.get("ogx_config") and running:
-        ons, _omodel, oowner = running[0]
+        ons, omodel, oowner = running[0]
         if fixed_in(ctx.get("release"), (3, 6)):
-            pop.expect("ogx.io/v1beta1", "OGXServer", ons, "ogx-ext", "ready", owner=oowner,
-                       created_by="ogx-external-access", variant="ogx-external-access", jira=JIRA_OGX_EXT,
-                       probes=[ready("OGXServer", ons, "ogx-ext"),
-                               field("OGXServer", ons, "ogx-ext", "status.externalURL", "contains", "https://")])
+            # 3.6 configures external TLS from the CR. Build the OGXServer with spec.network.externalAccess;
+            # the hostname (placeholder) and TLS secret are filled by phases/59-ogx-external at apply time,
+            # since they need the cluster's ingress domain. Objects go to _ogx_external (not the shard loop).
+            pg = "ogx-ext-pg"
+            for d in ctx["postgres"](ons, pg, "ogx", ctx["secret_value"](ctx["seed"], "ogx-ext-pg")):
+                pop.add("_ogx_external", d, state="ready" if d["kind"] == "Deployment" else "static", owner=oowner)
+            endpoint = f"http://{omodel}-predictor.{ons}.svc.cluster.local/v1"
+            docs = ctx["ogx_server"](ons, "ogx-ext", ctx["ogx_config"], endpoint, pg)   # [ConfigMap, OGXServer]
+            docs[1]["spec"]["network"] = {"externalAccess": {"enabled": True, "hostname": "__OGX_EXT_HOST__",
+                                                             "tls": {"secretName": "ogx-ext-tls"}}}
+            for d in docs:
+                is_srv = d["kind"] == "OGXServer"
+                pop.add("_ogx_external", label(d, "ogx-external-access") if is_srv else d,
+                        state="ready" if is_srv else "static", owner=oowner,
+                        variant="ogx-external-access" if is_srv else None,
+                        jira=JIRA_OGX_EXT if is_srv else None,
+                        probes=[ready("OGXServer", ons, "ogx-ext"),
+                                field("OGXServer", ons, "ogx-ext", "status.externalURL", "contains", "https://")] if is_srv else None)
         else:
             pop.skip("ogx-external-access",
                      f"operator doesn't configure external TLS on OGX; status.externalURL stays empty on "
