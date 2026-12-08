@@ -322,9 +322,14 @@ def external_model(spec):
          "metadata": {"name": prov, "namespace": EXT},
          "spec": {"provider": spec["provider"], "endpoint": endpoint,
                   "auth": {"type": "apikey", "secretRef": {"name": spec["secret"]}}}},
+        # modelName is the CLIENT-facing id (what callers send and the resolver matches to inject the
+        # provider key); targetModel is the UPSTREAM id the provider actually serves. They differ when the
+        # real model id isn't a valid k8s name (here Qwen3.6-35B-A3B -> client id qwen3-6-35b-a3b). The
+        # guide's examples have them equal, which hides this: get it wrong and the resolver never matches
+        # the request, so no key is injected and the upstream returns 401 "No api key passed in".
         {"apiVersion": "inference.opendatahub.io/v1alpha1", "kind": "ExternalModel",
          "metadata": {"name": name, "namespace": EXT},
-         "spec": {"modelName": mid, "externalProviderRefs": [
+         "spec": {"modelName": name, "externalProviderRefs": [
              {"ref": {"name": prov}, "targetModel": mid, "apiFormat": spec["format"], "path": spec["path"]}]}},
         {"apiVersion": "maas.opendatahub.io/v1alpha1", "kind": "MaaSModelRef",
          "metadata": {"name": name, "namespace": EXT, "annotations": {"openshift.io/display-name": f"External: {mid}"}},
