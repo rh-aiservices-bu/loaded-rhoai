@@ -77,6 +77,27 @@ def run(r, ctx):
         rc, out, err = kube.oc("exec", "-n", o["namespace"], pods[0]["metadata"]["name"], "--", "python3", "-c", code, timeout=120)
         r.check(CAT, f"OGX {o['namespace']}/{o['name']} answers a chat", rc == 0 and out.strip() == "200", (out or err).strip()[-200:])
 
+    # RAG canary (RHOAIENG-101811): ingest a document into a playground's vector store and confirm its
+    # content comes back from retrieval (inline sentence-transformers + pgvector), run inside the pod.
+    pgs = [o for o in inv if o["kind"] == "OGXServer" and o.get("createdBy") == "gen-ai-playground"]
+    rag_pod = rag_ns = None
+    for o in pgs:
+        running = [p for p in kube.list_all("Pod", o["namespace"], {"app.kubernetes.io/instance": o["name"]}) if p["status"].get("phase") == "Running"]
+        if running:
+            rag_pod, rag_ns = running[0]["metadata"]["name"], o["namespace"]
+            break
+    if rag_pod:
+        p = subprocess.run(["oc", "exec", "-i", "-n", rag_ns, rag_pod, "--", "env", "RAG_RUNS=3", "python3", "-"],
+                           stdin=open(os.path.join(root, "tools/rag_probe.py")), capture_output=True, text=True, timeout=900)
+        res = next((json.loads(l[len("RESULTS_JSON "):]) for l in p.stdout.splitlines() if l.startswith("RESULTS_JSON ")), None)
+        if res is None:
+            r.check(CAT, "playground RAG (RHOAIENG-101811): uploaded doc content is retrievable", False, (p.stdout + p.stderr).strip()[-200:])
+        else:
+            r.check(CAT, f"playground RAG (RHOAIENG-101811): uploaded doc content retrieved {res['retrieved']}/{res['runs']}",
+                    res["retrieved"] == res["runs"], f"ratio {res['ratio']} {res['details']}")
+    elif pgs:
+        r.add(CAT, "playground RAG (RHOAIENG-101811)", SKIP, "no running playground pod (all scaled to zero)", blocking=False)
+
     # Playgrounds and the MCP Gateway, as the users who own them.
     seed_file = os.path.join(ctx["pop_dir"], "seed.json")
     if ctx["seed"].get("playgrounds"):
