@@ -41,7 +41,7 @@ load_env_file() {
 load_env_file "$ROOT/generated/install.env"
 load_env_file "$ROOT/loaded-rhoai.env"
 
-PHASES=(00-preflight 10-operators 20-rhoai 30-maas 35-components 40-controller-limits 45-generate 50-identity 55-maas-tiers 58-mcp-gateway 60-population 62-seed 63-playgrounds 65-settle 68-load 70-maaspal 90-pin)
+PHASES=(00-preflight 10-operators 20-rhoai 30-maas 35-components 40-controller-limits 45-generate 50-identity 55-maas-tiers 56-external-models 58-mcp-gateway 60-population 62-seed 63-playgrounds 65-settle 68-load 70-maaspal 90-pin)
 
 cmd=${1:-}; shift || true
 case "$cmd" in
