@@ -113,6 +113,7 @@ def build(pop, refs, ctx):
     pop.add(sns, label(edited, "servingruntime-edited"), state="static", variant="servingruntime-edited",
             probes=[field("ServingRuntime", sns, "lr-vllm-cpu-edited", "spec.containers[*].args", "contains", "--max-model-len=2048")])
     build_real_vllm(pop, refs, sns, LLM, copy)
+    build_embedding_vllm(pop, refs, sns)
 
     def var_isvc(name, var, predictor_extra, annotations=None):
         ann = {"serving.kserve.io/deploymentMode": "RawDeployment", "openshift.io/display-name": name, **(annotations or {})}
@@ -514,3 +515,40 @@ def build_real_vllm(pop, refs, sns, llm_ns, runtime_copy):
     pop.inventory[-1]["servedModel"] = REAL_MODEL
     pop.inventory[-1]["chatUrl"] = f"https://{lname}-kserve-workload-svc.{llm_ns}.svc.cluster.local:8000/v1/chat/completions"
     pop.inventory[-1]["apiTests"] = True
+
+
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"   # small CPU embedding model; foundation for RAG (RHOAIENG-101811)
+
+
+def build_embedding_vllm(pop, refs, sns):
+    """A real CPU embedding model on the x86 vLLM CPU runtime, for RAG. vLLM serves /v1/embeddings when
+    run with --runner=pooling; the model (a BertModel) is auto-detected as a pooling model. The CPU
+    backend reserves --gpu-memory-utilization of the container memory (its name notwithstanding), so it
+    must be lowered or startup fails ('Available memory ... less than desired CPU memory utilization')."""
+    ro = refs["runtimeTemplate"]["object"]
+    rt_name = "lr-vllm-cpu-embed"
+    args = ro["spec"]["containers"][0]["args"] + ["--runner=pooling", "--gpu-memory-utilization=0.5"]
+    rt = {"apiVersion": ro["apiVersion"], "kind": ro["kind"],
+          "metadata": {"name": rt_name, "namespace": sns, "labels": dict(ro["metadata"].get("labels", {})),
+                       "annotations": dict(ro["metadata"].get("annotations", {}),
+                                           **{"openshift.io/display-name": "vLLM CPU (embeddings)"})},
+          "spec": {**ro["spec"], "containers": [dict(ro["spec"]["containers"][0], args=args)]}}
+    pop.add(sns, label(rt, "servingruntime-embed"), state="static", variant="servingruntime-embed",
+            probes=[field("ServingRuntime", sns, rt_name, "spec.containers[*].args", "contains", "--runner=pooling")])
+
+    name = "var-embed-cpu"
+    resources = {"requests": {"cpu": "1", "memory": "3Gi"}, "limits": {"cpu": "2", "memory": "5Gi"}}
+    pop.add(sns, label({"apiVersion": "serving.kserve.io/v1beta1", "kind": "InferenceService",
+                        "metadata": {"name": name, "namespace": sns, "labels": {"opendatahub.io/dashboard": "true"},
+                                     "annotations": {"serving.kserve.io/deploymentMode": "RawDeployment", "openshift.io/display-name": "bge-small (vLLM CPU embeddings)"}},
+                        "spec": {"predictor": {"minReplicas": 1, "maxReplicas": 1,
+                                               "model": {"modelFormat": {"name": "vLLM"}, "runtime": rt_name,
+                                                         "storageUri": f"hf://{EMBED_MODEL}", "resources": resources}}}},
+                       "isvc-embedding-cpu"),
+            state="running", variant="isvc-embedding-cpu",
+            probes=[ready("InferenceService", sns, name),
+                    {"type": "pod", "namespace": sns, "labels": {"serving.kserve.io/inferenceservice": name},
+                     "path": "spec.containers[*].image", "op": "eq", "value": refs["vllmCpuImage"]}])
+    # The functional section posts to /v1/embeddings (not chat) for an entry carrying servedEmbedding.
+    pop.inventory[-1]["servedEmbedding"] = name
+    pop.inventory[-1]["embedUrl"] = f"http://{name}-predictor.{sns}.svc.cluster.local/v1/embeddings"

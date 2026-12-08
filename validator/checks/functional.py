@@ -33,10 +33,14 @@ def run(r, ctx):
         expect[rid] = (label, ok)
 
     ok_chat = lambda res: res["code"] == 200 and '"choices"' in res["body"]
+    ok_embed = lambda res: res["code"] == 200 and '"embedding"' in res["body"]
     for o in inv:
         k, ns, n = o["kind"], o["namespace"], o["name"]
         chat = dict(CHAT, model=o.get("servedModel", "sim"))
-        if k == "InferenceService" and o["state"] == "running":
+        if o.get("servedEmbedding"):
+            add(f"embed/{ns}/{n}", f"{k} {ns}/{n} returns embeddings", {"method": "POST", "url": o["embedUrl"],
+                "body": {"model": o["servedEmbedding"], "input": ["hello from loaded-rhoai"]}}, ok_embed)
+        elif k == "InferenceService" and o["state"] == "running":
             add(f"isvc/{ns}/{n}", f"InferenceService {ns}/{n} answers a chat", {"method": "POST", "url": f"http://{n}-predictor.{ns}.svc.cluster.local/v1/chat/completions", "body": chat}, ok_chat)
         elif o.get("chatUrl"):
             add(f"chat/{ns}/{n}", f"{k} {ns}/{n} answers a chat", {"method": "POST", "url": o["chatUrl"], "body": chat}, ok_chat)
