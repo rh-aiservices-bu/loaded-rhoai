@@ -38,6 +38,16 @@ def run(r, ctx):
     r.check(CAT, "every Subscription's CSV Succeeded", not bad, f"{len(subs)} subscriptions; not Succeeded: {bad}")
     unpinned = [f"{s['metadata']['namespace']}/{s['spec']['name']}" for s in subs if s["spec"].get("installPlanApproval") != "Manual"]
     r.check(CAT, "every Subscription pinned to Manual approval", not unpinned, f"Automatic: {unpinned}", blocking=False)
+
+    # Escalation canary PSAP-2733: the RHCL WASM auth-service timeout defaults to 200ms, too aggressive
+    # under high concurrency (maaspal load_test saw 55.7% errors). We raise it; this check confirms the
+    # workaround is in force and catches a regression (e.g. an upgrade resetting the Subscription).
+    rhcl = next((s for s in subs if s["spec"].get("name") == "rhcl-operator"), None)
+    env = {e.get("name"): e.get("value") for e in (rhcl or {}).get("spec", {}).get("config", {}).get("env", [])} if rhcl else {}
+    timeout = env.get("AUTH_SERVICE_TIMEOUT")
+    r.check(CAT, "RHCL AUTH_SERVICE_TIMEOUT raised above the 200ms default (PSAP-2733)",
+            rhcl is not None and timeout not in (None, "", "200ms"),
+            f"rhcl-operator Subscription AUTH_SERVICE_TIMEOUT={timeout!r}" if rhcl else "rhcl-operator Subscription not found")
     # Check whatever RHOAI is installed. After an upgrade it's no longer the release the population
     # was built for (ctx["rhoai_csv"]); the upgrade section reports the change.
     installed = {n: ph for (ns, n), ph in csvs.items() if ns == "redhat-ods-operator" and n.startswith("rhods-operator.")}

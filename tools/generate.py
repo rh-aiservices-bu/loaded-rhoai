@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import random
+import re
 
 import_yaml = None
 
@@ -58,19 +59,26 @@ class Pop:
         self.inventory = []
         self.skipped = []   # variants that can't be healthy on this release, with the reason
 
-    def skip(self, variant, reason):
-        self.skipped.append({"variant": variant, "reason": reason})
+    def skip(self, variant, reason, jira=None):
+        # jira links a gated-off variant to the customer escalation it tracks (still broken on this release).
+        self.skipped.append({"variant": variant, "reason": reason, **({"jira": jira} if jira else {})})
 
-    def add(self, ns_key, doc, state="static", owner=None, variant=None, probes=None):
+    def add(self, ns_key, doc, state="static", owner=None, variant=None, probes=None, jira=None):
+        # jira tags an object with the customer escalation it reproduces (tracked across upgrades).
+        if jira:
+            md = doc["metadata"]
+            md["labels"] = {**(md.get("labels") or {}), "loaded-rhoai.io/jira": jira}
         self.docs.setdefault(ns_key, []).append(doc)
         self.expect(doc["apiVersion"], doc["kind"], doc["metadata"].get("namespace"), doc["metadata"]["name"], state, owner,
-                    variant=variant, probes=probes)
+                    variant=variant, probes=probes, jira=jira)
 
-    def expect(self, api_version, kind, ns, name, state, owner=None, created_by=None, variant=None, probes=None):
+    def expect(self, api_version, kind, ns, name, state, owner=None, created_by=None, variant=None, probes=None, jira=None):
         """Record an object; also used for objects something else creates (a seeding step, or the product
-        on a user's behalf). Variants carry effect probes (tools/variants.py)."""
+        on a user's behalf). Variants carry effect probes (tools/variants.py); jira links the object to the
+        customer escalation it reproduces, so the variants/upgrade sections track it across releases."""
         self.inventory.append({"apiVersion": api_version, "kind": kind, "namespace": ns, "name": name, "state": state, "owner": owner,
                                **({"createdBy": created_by} if created_by else {}), **({"variant": variant} if variant else {}),
+                               **({"jira": jira} if jira else {}),
                                **({"probes": probes} if probes else {})})
 
 
@@ -294,7 +302,53 @@ def ogx_server(ns, name, base_config, endpoint, pg):
     ]
 
 
-def build(cfg, seed, images, ogx_config=None, refs=None):
+def external_model(spec):
+    """Register a third-party model through MaaS (rhoai-maas-guide phase 8, RHOAI 3.5+): ExternalProvider +
+    ExternalModel + MaaSModelRef, plus a subscription/auth policy for all authenticated users. The API-key
+    Secret (label inference.llm-d.ai/ipp-managed=true, key api-key) is created at apply time by
+    phases/56-external-models, never rendered here. Foundation for the external-model escalations
+    (RHOAIENG-90257 default max_tokens; RHOAIENG-101804 private-CA, which adds tls.credentialName on 3.6)."""
+    EXT, MAAS = "external-models", "models-as-a-service"
+    mid = spec["id"]
+    name = re.sub(r"[^a-z0-9-]+", "-", mid.lower()).strip("-") or "external-model"
+    prov = re.sub(r"[^a-z0-9-]+", "-", spec["provider"].lower()).strip("-") or "external"
+    # ExternalProvider.endpoint wants a bare host (the guide uses e.g. api.openai.com); the /v1... lives in
+    # the model path. Accept a full base URL too: strip the scheme and a trailing /vN or slash.
+    endpoint = re.sub(r"/v\d+$", "", re.sub(r"^https?://", "", spec["endpoint"]).rstrip("/"))
+    return [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": EXT,
+            "labels": {"opendatahub.io/generated-namespace": "true", "maas.opendatahub.io/gateway-access": "true"}}},
+        {"apiVersion": "inference.opendatahub.io/v1alpha1", "kind": "ExternalProvider",
+         "metadata": {"name": prov, "namespace": EXT},
+         "spec": {"provider": spec["provider"], "endpoint": endpoint,
+                  "auth": {"type": "apikey", "secretRef": {"name": spec["secret"]}}}},
+        # modelName is the CLIENT-facing id (what callers send and the resolver matches to inject the
+        # provider key); targetModel is the UPSTREAM id the provider actually serves. They differ when the
+        # real model id isn't a valid k8s name (here Qwen3.6-35B-A3B -> client id qwen3-6-35b-a3b). The
+        # guide's examples have them equal, which hides this: get it wrong and the resolver never matches
+        # the request, so no key is injected and the upstream returns 401 "No api key passed in".
+        {"apiVersion": "inference.opendatahub.io/v1alpha1", "kind": "ExternalModel",
+         "metadata": {"name": name, "namespace": EXT},
+         "spec": {"modelName": name, "externalProviderRefs": [
+             {"ref": {"name": prov}, "targetModel": mid, "apiFormat": spec["format"], "path": spec["path"]}]}},
+        {"apiVersion": "maas.opendatahub.io/v1alpha1", "kind": "MaaSModelRef",
+         "metadata": {"name": name, "namespace": EXT, "annotations": {"openshift.io/display-name": f"External: {mid}"}},
+         "spec": {"modelRef": {"kind": "ExternalModel", "name": name}}},
+        {"apiVersion": "maas.opendatahub.io/v1alpha1", "kind": "MaaSAuthPolicy",
+         "metadata": {"name": f"external-{name}-access", "namespace": MAAS},
+         "spec": {"modelRefs": [{"name": name, "namespace": EXT}],
+                  "subjects": {"groups": [{"name": "system:authenticated"}], "users": []}}},
+        # Low priority (below the tiers at 50/60/70): a key binds to its highest-priority matching
+        # subscription, so a higher value here would hijack every authenticated user's tier binding
+        # (and the load generator's). Access to the model comes from the MaaSAuthPolicy above, not this.
+        {"apiVersion": "maas.opendatahub.io/v1alpha1", "kind": "MaaSSubscription",
+         "metadata": {"name": f"external-{name}", "namespace": MAAS},
+         "spec": {"owner": {"groups": [{"name": "system:authenticated"}], "users": []}, "priority": 10,
+                  "modelRefs": [{"name": name, "namespace": EXT, "tokenRateLimits": [{"limit": 100000, "window": "1h"}]}]}},
+    ]
+
+
+def build(cfg, seed, images, ogx_config=None, refs=None, release=None, ext_model=None):
     pop = Pop(cfg, seed, images)
     users = make_users(cfg, seed)
     teams = sorted({u["team"] for u in users.values()})
@@ -468,12 +522,23 @@ def build(cfg, seed, images, ogx_config=None, refs=None):
         ns = f"lr-{tail[(i + 4) % len(tail)]}"
         pop.add("_after_ca", {"apiVersion": "trustyai.opendatahub.io/v1", "kind": "EvalHub", "metadata": {"name": "evalhub", "namespace": ns},
                               "spec": {"database": {"type": "sqlite"}}}, state="ready")
-    # MLflow is cluster-scoped: one tracking server for the whole cluster, as the dashboard expects.
+    # MLflow is cluster-scoped and the CR name must be 'mlflow' (the operator enforces a singleton).
+    # Backed by an external Postgres (the supported, production config customers use; RHOAIENG-102324)
+    # rather than SQLite. The URI needs sslmode=disable, or MLflow's psycopg2 fails to connect with
+    # "server does not support SSL, but SSL was required" (the PG has no TLS). Postgres + the URI secret
+    # go in the cluster shard ahead of the CR; MLflow retries until the database is up.
+    mlns = "redhat-ods-applications"
+    mlpw = secret_value(seed, "mlflow-db")
+    for d in postgres(mlns, "mlflow-db", "mlflow", mlpw):
+        pop.add("_cluster", d, state="ready" if d["kind"] == "Deployment" else "static")
+    pop.add("_cluster", {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "mlflow-db-uri", "namespace": mlns},
+                         "stringData": {"uri": f"postgresql://mlflow:{mlpw}@mlflow-db.{mlns}.svc:5432/mlflow?sslmode=disable"}})
     pop.add("_cluster", {"apiVersion": "mlflow.opendatahub.io/v1", "kind": "MLflow", "metadata": {"name": "mlflow"},
-                         "spec": {"backendStoreUri": "sqlite:////mlflow/mlflow.db", "registryStoreUri": "sqlite:////mlflow/mlflow.db",
+                         "spec": {"backendStoreUriFrom": {"name": "mlflow-db-uri", "key": "uri"},
+                                  "registryStoreUriFrom": {"name": "mlflow-db-uri", "key": "uri"},
                                   "artifactsDestination": "file:///mlflow/artifacts", "serveArtifacts": True,
                                   "storage": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "5Gi"}}}}},
-            state="ready")
+            state="ready", jira="RHOAIENG-102324")
     # Gen AI playgrounds: created through the dashboard's gen-ai API by a team member, exactly as the
     # dashboard does it (phase 63). One per team that uses gen AI, wired to a MaaS model.
     playgrounds = []
@@ -491,11 +556,27 @@ def build(cfg, seed, images, ogx_config=None, refs=None):
         playgrounds.append({"namespace": ns, "user": user, "model": maas_models[i % len(maas_models)]})
         pop.expect("ogx.io/v1beta1", "OGXServer", ns, "lsd-genai-playground", "ready", owner=user, created_by="gen-ai-playground")
 
+    # External model through MaaS (foundation for the external-model escalations). Config-gated: only when
+    # one is supplied (phase 45 passes --external-model-*). Objects go to _external, which phase 60 does not
+    # apply; phases/56-external-models creates the API-key Secret then applies external-model.json.
+    if ext_model:
+        em_name = re.sub(r"[^a-z0-9-]+", "-", ext_model["id"].lower()).strip("-") or "external-model"
+        for d in external_model(ext_model):
+            variant = probes = None
+            if d["kind"] == "ExternalModel":
+                variant = "external-model"
+                probes = [{"type": "field", "kind": "ExternalModel", "namespace": "external-models", "name": em_name,
+                           "path": "status.conditions[Ready].status", "op": "eq", "value": "True"},
+                          {"type": "field", "kind": "MaaSModelRef", "namespace": "external-models", "name": em_name,
+                           "path": "status.conditions[Ready].status", "op": "eq", "value": "True"}]
+            pop.add("_external", d, state="static", variant=variant, probes=probes)
+
     # Customised variants: upgrade canaries, one per non-default configuration path (tools/variants.py).
     if refs and running_models:
         import variants
         variants.build(pop, refs, {
             "teams": teams, "running_models": running_models, "seed": seed, "buckets": buckets,
+            "release": release, "ogx_config": ogx_config, "ogx_server": ogx_server,
             "postgres": postgres, "secret_value": secret_value, "dspa": dspa, "raycluster": raycluster,
             "trainjob": trainjob, "spark": spark_pi,
             "serving_runtime": lambda ns, name: {**serving_runtime(ns), "metadata": {**serving_runtime(ns)["metadata"], "name": name}},
@@ -518,6 +599,14 @@ def main():
     ap.add_argument("--running-models", type=int, help="override how many of them run")
     ap.add_argument("--ogx-config", help="the OGX image's config.yaml (tools/ogx_base_config.sh); without it, no OGX servers")
     ap.add_argument("--refs", help="shipped names and objects from tools/cluster_refs.py; without it, no customised variants")
+    ap.add_argument("--release", default=os.environ.get("RHOAI_VERSION"), help="RHOAI release (e.g. 3.5.2, 3.6.0-ea.2); gates escalation canaries per release")
+    # External model through MaaS. The API key is NOT passed here (phases/56-external-models creates the Secret).
+    ap.add_argument("--external-model-id", help="external model id, e.g. gpt-4o-mini; enables external-model objects")
+    ap.add_argument("--external-model-url", help="provider endpoint host, e.g. api.openai.com")
+    ap.add_argument("--external-model-provider", default="openai", help="ExternalProvider spec.provider (default openai)")
+    ap.add_argument("--external-model-format", default="openai-chat", help="ExternalModel apiFormat (default openai-chat)")
+    ap.add_argument("--external-model-path", default="/v1/chat/completions", help="upstream path (default /v1/chat/completions)")
+    ap.add_argument("--external-model-secret", default="lr-external-model-key", help="name of the api-key Secret in external-models")
     a = ap.parse_args()
     images = json.load(open(a.images))
     cfg = dict(PROFILES[a.profile])
@@ -527,7 +616,11 @@ def main():
         cfg["sv_running"] = a.running_models
     ogx_config = open(a.ogx_config).read() if a.ogx_config else None
     refs = json.load(open(a.refs)) if a.refs else None
-    pop, users, buckets = build(cfg, a.seed, images, ogx_config, refs)
+    ext_model = None
+    if a.external_model_id and a.external_model_url:
+        ext_model = {"id": a.external_model_id, "endpoint": a.external_model_url, "provider": a.external_model_provider,
+                     "format": a.external_model_format, "path": a.external_model_path, "secret": a.external_model_secret}
+    pop, users, buckets = build(cfg, a.seed, images, ogx_config, refs, a.release, ext_model)
 
     name = a.profile + (f"-m{cfg['sv_total']}" if a.models is not None else "")
     out = os.path.join(a.out, name)
@@ -553,6 +646,16 @@ def main():
     after_ca = pop.docs.pop("_after_ca", [])
     with open(os.path.join(out, "shards", "099-after-ca.json"), "w") as f:
         json.dump({"apiVersion": "v1", "kind": "List", "items": after_ca}, f)
+    # External-model objects are applied by phases/56-external-models (after it creates the API-key Secret),
+    # NOT by the phase-60 shard loop, so pop them out before the shards are written.
+    external = pop.docs.pop("_external", [])
+    with open(os.path.join(out, "external-model.json"), "w") as f:
+        json.dump({"apiVersion": "v1", "kind": "List", "items": external}, f)
+    # OGX external-access objects (>=3.6 only): applied by phases/59-ogx-external after it fills the
+    # hostname and mints the TLS secret; not applied by the phase-60 shard loop.
+    ogx_ext = pop.docs.pop("_ogx_external", [])
+    with open(os.path.join(out, "ogx-external.json"), "w") as f:
+        json.dump({"apiVersion": "v1", "kind": "List", "items": ogx_ext}, f)
     keys = sorted(pop.docs)
     for s in range(0, len(keys), 25):
         items = [d for k in keys[s:s + 25] for d in pop.docs[k]]

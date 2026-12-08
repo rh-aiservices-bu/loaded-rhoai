@@ -175,6 +175,11 @@ CATALOG_PULL_SECRET=lr-rhoai-fbc-pull tools/reinstall_rhoai.sh \
   --catalog quay.io/rhoai/rhoai-fbc-fragment@sha256:<digest> beta rhods-operator.3.6
 ```
 
+Get a fresh fragment digest from the devops tracer
+([`rhods-devops-infra`](https://github.com/red-hat-data-services/rhods-devops-infra/tree/main/tools/tracer),
+`tools/tracer`): `tracer.sh -n --version 3.6` for the latest nightly, `tracer.sh --version 3.6` for the
+latest build. The pinned digest in `manifests/upgrade/rhoai-3.6-rc-catalogsource.yaml` moves as the RC does.
+
 Name the channel and CSV explicitly: `auto auto` resolves to the fragment's *default* channel
 (`stable-3.x`, a 3.5 z-stream), not 3.6. The IDMS redirects the `rhoai` org to quay by digest; `rhaii`
 (the vLLM serving runtimes) is in a quay org the available token can't pull, so those model-serving

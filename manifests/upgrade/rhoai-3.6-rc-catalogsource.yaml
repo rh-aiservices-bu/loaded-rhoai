@@ -2,6 +2,8 @@
 # catalog). tools/reinstall_rhoai.sh --catalog <image> auto auto creates this CatalogSource, discovers
 # the channel and CSV it serves, and reinstalls rhods-operator from it. Dependency operators (RHCL,
 # cert-manager, etc.) still resolve from their own catalogs. Image pinned by digest for repeatability.
+# Refresh the digest with the devops tracer (github.com/red-hat-data-services/rhods-devops-infra,
+# tools/tracer): `tracer.sh -n --version 3.6` for the latest nightly, `--version 3.6` for the latest build.
 apiVersion: operators.coreos.com/v1alpha1
 kind: CatalogSource
 metadata:
@@ -10,7 +12,7 @@ metadata:
   labels: {loaded-rhoai.io/managed: "true"}
 spec:
   sourceType: grpc
-  image: quay.io/rhoai/rhoai-fbc-fragment@sha256:96ad184d119421e4b3e724c976c352c34f3d034555d08896fe8826248b9cb78d
+  image: quay.io/rhoai/rhoai-fbc-fragment@sha256:864736d57a0cc00736f0e1df8c52c0cdbf3fe2c8f3242e287af8e5fbd02f2303
   displayName: RHOAI 3.6 RC (FBC fragment)
   publisher: loaded-rhoai
   updateStrategy: {registryPoll: {interval: 30m}}

@@ -33,10 +33,14 @@ def run(r, ctx):
         expect[rid] = (label, ok)
 
     ok_chat = lambda res: res["code"] == 200 and '"choices"' in res["body"]
+    ok_embed = lambda res: res["code"] == 200 and '"embedding"' in res["body"]
     for o in inv:
         k, ns, n = o["kind"], o["namespace"], o["name"]
         chat = dict(CHAT, model=o.get("servedModel", "sim"))
-        if k == "InferenceService" and o["state"] == "running":
+        if o.get("servedEmbedding"):
+            add(f"embed/{ns}/{n}", f"{k} {ns}/{n} returns embeddings", {"method": "POST", "url": o["embedUrl"],
+                "body": {"model": o["servedEmbedding"], "input": ["hello from loaded-rhoai"]}}, ok_embed)
+        elif k == "InferenceService" and o["state"] == "running":
             add(f"isvc/{ns}/{n}", f"InferenceService {ns}/{n} answers a chat", {"method": "POST", "url": f"http://{n}-predictor.{ns}.svc.cluster.local/v1/chat/completions", "body": chat}, ok_chat)
         elif o.get("chatUrl"):
             add(f"chat/{ns}/{n}", f"{k} {ns}/{n} answers a chat", {"method": "POST", "url": o["chatUrl"], "body": chat}, ok_chat)
@@ -72,6 +76,27 @@ def run(r, ctx):
                 "headers={'Content-Type':'application/json'}),timeout=60)\nprint(r.status)")
         rc, out, err = kube.oc("exec", "-n", o["namespace"], pods[0]["metadata"]["name"], "--", "python3", "-c", code, timeout=120)
         r.check(CAT, f"OGX {o['namespace']}/{o['name']} answers a chat", rc == 0 and out.strip() == "200", (out or err).strip()[-200:])
+
+    # RAG canary (RHOAIENG-101811): ingest a document into a playground's vector store and confirm its
+    # content comes back from retrieval (inline sentence-transformers + pgvector), run inside the pod.
+    pgs = [o for o in inv if o["kind"] == "OGXServer" and o.get("createdBy") == "gen-ai-playground"]
+    rag_pod = rag_ns = None
+    for o in pgs:
+        running = [p for p in kube.list_all("Pod", o["namespace"], {"app.kubernetes.io/instance": o["name"]}) if p["status"].get("phase") == "Running"]
+        if running:
+            rag_pod, rag_ns = running[0]["metadata"]["name"], o["namespace"]
+            break
+    if rag_pod:
+        p = subprocess.run(["oc", "exec", "-i", "-n", rag_ns, rag_pod, "--", "env", "RAG_RUNS=3", "python3", "-"],
+                           stdin=open(os.path.join(root, "tools/rag_probe.py")), capture_output=True, text=True, timeout=900)
+        res = next((json.loads(l[len("RESULTS_JSON "):]) for l in p.stdout.splitlines() if l.startswith("RESULTS_JSON ")), None)
+        if res is None:
+            r.check(CAT, "playground RAG (RHOAIENG-101811): uploaded doc content is retrievable", False, (p.stdout + p.stderr).strip()[-200:])
+        else:
+            r.check(CAT, f"playground RAG (RHOAIENG-101811): uploaded doc content retrieved {res['retrieved']}/{res['runs']}",
+                    res["retrieved"] == res["runs"], f"ratio {res['ratio']} {res['details']}")
+    elif pgs:
+        r.add(CAT, "playground RAG (RHOAIENG-101811)", SKIP, "no running playground pod (all scaled to zero)", blocking=False)
 
     # Playgrounds and the MCP Gateway, as the users who own them.
     seed_file = os.path.join(ctx["pop_dir"], "seed.json")

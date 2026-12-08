@@ -12,6 +12,10 @@ python3 tools/cluster_refs.py "$GEN_DIR/cluster-refs.json" || die "cluster refs"
 log "population $POP, seed $SEED"
 python3 tools/generate.py --profile "$PROFILE" --seed "$SEED" ${MODELS:+--models "$MODELS"} ${RUNNING_MODELS:+--running-models "$RUNNING_MODELS"} \
   --out "$GEN_DIR" --images "$GEN_DIR/notebook-images.json" --ogx-config "$GEN_DIR/ogx-base-config.yaml" \
-  --refs "$GEN_DIR/cluster-refs.json" || die "generate"
+  --refs "$GEN_DIR/cluster-refs.json" --release "$RHOAI_VERSION" \
+  ${EXTERNAL_MODEL_ID:+--external-model-id "$EXTERNAL_MODEL_ID"} ${EXTERNAL_MODEL_URL:+--external-model-url "$EXTERNAL_MODEL_URL"} \
+  ${EXTERNAL_MODEL_PROVIDER:+--external-model-provider "$EXTERNAL_MODEL_PROVIDER"} ${EXTERNAL_MODEL_FORMAT:+--external-model-format "$EXTERNAL_MODEL_FORMAT"} \
+  ${EXTERNAL_MODEL_PATH:+--external-model-path "$EXTERNAL_MODEL_PATH"} ${EXTERNAL_MODEL_SECRET:+--external-model-secret "$EXTERNAL_MODEL_SECRET"} \
+  || die "generate"
 [ -f "$GEN_DIR/$POP/users.json" ] || die "expected $GEN_DIR/$POP/users.json"
 log "phase 45 done"

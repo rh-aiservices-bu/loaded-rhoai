@@ -31,6 +31,15 @@ def ready(kind, ns, name, cond="Ready"):
     return field(kind, ns, name, f"status.conditions[{cond}].status", "eq", "True")
 
 
+def fixed_in(release, min_mm):
+    """True if `release` (e.g. '3.6.0-ea.2') is at or past the major.minor `min_mm` (e.g. (3, 6)).
+    Escalation canaries gate on this: a known-broken scenario is gated off below its fix release and
+    built with its effect probe at or above it, so the upgrade comparison records when it flips."""
+    import re
+    m = re.match(r"(\d+)\.(\d+)", release or "")
+    return bool(m) and (int(m.group(1)), int(m.group(2))) >= min_mm
+
+
 def sim_container(model, env=None, extra_args=None):
     return {"name": "main", "image": SIM_IMAGE, "imagePullPolicy": "IfNotPresent", "command": ["/app/llm-d-inference-sim"],
             "args": ["--port", "8000", "--model", model, "--max-model-len", "8192", *(extra_args or []), "--mode", "random",
@@ -104,6 +113,7 @@ def build(pop, refs, ctx):
     pop.add(sns, label(edited, "servingruntime-edited"), state="static", variant="servingruntime-edited",
             probes=[field("ServingRuntime", sns, "lr-vllm-cpu-edited", "spec.containers[*].args", "contains", "--max-model-len=2048")])
     build_real_vllm(pop, refs, sns, LLM, copy)
+    build_embedding_vllm(pop, refs, sns)
 
     def var_isvc(name, var, predictor_extra, annotations=None):
         ann = {"serving.kserve.io/deploymentMode": "RawDeployment", "openshift.io/display-name": name, **(annotations or {})}
@@ -241,6 +251,40 @@ def build(pop, refs, ctx):
             state="ready", variant="modelregistry-external-db",
             probes=[ready("ModelRegistry", mr, "lr-registry-extdb", "Available"),
                     field("ModelRegistry", mr, "lr-registry-extdb", "spec.postgres.host", "eq", "lr-registry-db")])
+
+    # ---- OGX external access (escalation canary, RHOAIENG-101618) ------------------------------
+    # On <3.6 the operator doesn't configure external TLS for OGX: setting spec.network.externalAccess
+    # yields no HTTPS endpoint and status.externalURL stays empty (customer workaround: a manual
+    # edge-terminated OpenShift Route). 3.6 fixes it (ogx-k8s-operator PR #330, in the EA2 code line):
+    # the operator creates the Ingress/edge Route from the CR and populates status.externalURL.
+    # Gated off while broken; at/after 3.6 the object is created by phases/59-ogx-external (it needs a
+    # runtime hostname + TLS secret) and validated by the effect probe recorded here.
+    JIRA_OGX_EXT = "RHOAIENG-101618"
+    if ctx.get("ogx_config") and running:
+        ons, omodel, oowner = running[0]
+        if fixed_in(ctx.get("release"), (3, 6)):
+            # 3.6 configures external TLS from the CR. Build the OGXServer with spec.network.externalAccess;
+            # the hostname (placeholder) and TLS secret are filled by phases/59-ogx-external at apply time,
+            # since they need the cluster's ingress domain. Objects go to _ogx_external (not the shard loop).
+            pg = "ogx-ext-pg"
+            for d in ctx["postgres"](ons, pg, "ogx", ctx["secret_value"](ctx["seed"], "ogx-ext-pg")):
+                pop.add("_ogx_external", d, state="ready" if d["kind"] == "Deployment" else "static", owner=oowner)
+            endpoint = f"http://{omodel}-predictor.{ons}.svc.cluster.local/v1"
+            docs = ctx["ogx_server"](ons, "ogx-ext", ctx["ogx_config"], endpoint, pg)   # [ConfigMap, OGXServer]
+            docs[1]["spec"]["network"] = {"externalAccess": {"enabled": True, "hostname": "__OGX_EXT_HOST__",
+                                                             "tls": {"secretName": "ogx-ext-tls"}}}
+            for d in docs:
+                is_srv = d["kind"] == "OGXServer"
+                pop.add("_ogx_external", label(d, "ogx-external-access") if is_srv else d,
+                        state="ready" if is_srv else "static", owner=oowner,
+                        variant="ogx-external-access" if is_srv else None,
+                        jira=JIRA_OGX_EXT if is_srv else None,
+                        probes=[ready("OGXServer", ons, "ogx-ext"),
+                                field("OGXServer", ons, "ogx-ext", "status.externalURL", "contains", "https://")] if is_srv else None)
+        else:
+            pop.skip("ogx-external-access",
+                     f"operator doesn't configure external TLS on OGX; status.externalURL stays empty on "
+                     f"{ctx.get('release')} (workaround: a manual edge Route)", jira=JIRA_OGX_EXT)
 
     # ---- Ray, training, Kueue -----------------------------------------------------------------
     bns, team = f"lr-{teams[0]}-batch", teams[0]
@@ -485,3 +529,40 @@ def build_real_vllm(pop, refs, sns, llm_ns, runtime_copy):
     pop.inventory[-1]["servedModel"] = REAL_MODEL
     pop.inventory[-1]["chatUrl"] = f"https://{lname}-kserve-workload-svc.{llm_ns}.svc.cluster.local:8000/v1/chat/completions"
     pop.inventory[-1]["apiTests"] = True
+
+
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"   # small CPU embedding model; foundation for RAG (RHOAIENG-101811)
+
+
+def build_embedding_vllm(pop, refs, sns):
+    """A real CPU embedding model on the x86 vLLM CPU runtime, for RAG. vLLM serves /v1/embeddings when
+    run with --runner=pooling; the model (a BertModel) is auto-detected as a pooling model. The CPU
+    backend reserves --gpu-memory-utilization of the container memory (its name notwithstanding), so it
+    must be lowered or startup fails ('Available memory ... less than desired CPU memory utilization')."""
+    ro = refs["runtimeTemplate"]["object"]
+    rt_name = "lr-vllm-cpu-embed"
+    args = ro["spec"]["containers"][0]["args"] + ["--runner=pooling", "--gpu-memory-utilization=0.5"]
+    rt = {"apiVersion": ro["apiVersion"], "kind": ro["kind"],
+          "metadata": {"name": rt_name, "namespace": sns, "labels": dict(ro["metadata"].get("labels", {})),
+                       "annotations": dict(ro["metadata"].get("annotations", {}),
+                                           **{"openshift.io/display-name": "vLLM CPU (embeddings)"})},
+          "spec": {**ro["spec"], "containers": [dict(ro["spec"]["containers"][0], args=args)]}}
+    pop.add(sns, label(rt, "servingruntime-embed"), state="static", variant="servingruntime-embed",
+            probes=[field("ServingRuntime", sns, rt_name, "spec.containers[*].args", "contains", "--runner=pooling")])
+
+    name = "var-embed-cpu"
+    resources = {"requests": {"cpu": "1", "memory": "3Gi"}, "limits": {"cpu": "2", "memory": "5Gi"}}
+    pop.add(sns, label({"apiVersion": "serving.kserve.io/v1beta1", "kind": "InferenceService",
+                        "metadata": {"name": name, "namespace": sns, "labels": {"opendatahub.io/dashboard": "true"},
+                                     "annotations": {"serving.kserve.io/deploymentMode": "RawDeployment", "openshift.io/display-name": "bge-small (vLLM CPU embeddings)"}},
+                        "spec": {"predictor": {"minReplicas": 1, "maxReplicas": 1,
+                                               "model": {"modelFormat": {"name": "vLLM"}, "runtime": rt_name,
+                                                         "storageUri": f"hf://{EMBED_MODEL}", "resources": resources}}}},
+                       "isvc-embedding-cpu"),
+            state="running", variant="isvc-embedding-cpu",
+            probes=[ready("InferenceService", sns, name),
+                    {"type": "pod", "namespace": sns, "labels": {"serving.kserve.io/inferenceservice": name},
+                     "path": "spec.containers[*].image", "op": "eq", "value": refs["vllmCpuImage"]}])
+    # The functional section posts to /v1/embeddings (not chat) for an entry carrying servedEmbedding.
+    pop.inventory[-1]["servedEmbedding"] = name
+    pop.inventory[-1]["embedUrl"] = f"http://{name}-predictor.{sns}.svc.cluster.local/v1/embeddings"
